@@ -95,9 +95,13 @@ cd /opt/docker/portainer-compose-unpacker/stacks/restic/docker-restic-config
 ./scripts/restic-run.sh n8n restore latest --target /restore --include /source/1/meta
 ```
 
-The script prints nothing but the restic output and passes the exit status on,
-so it works in pipelines. For example, to check that the backed-up dump is
-identical to the file on the host (run no backup in between):
+The standard output of the script is exactly the restic output and the exit
+status is passed on, so it works in pipelines. `docker compose` itself may still
+write warnings to standard error, for example that `RESTIC_KEEP_DAILY` is not
+set; they are harmless because the job files define the retention.
+
+For example, to check that the backed-up dump is identical to the file on the
+host (run no backup in between):
 
 ```sh
 sudo sha256sum /srv/backup/zeus/n8n/db/latest.sql
@@ -109,8 +113,9 @@ Inside the container the job's sources appear at `/source/1`, `/source/2` and
 (`RESTIC_RESTORE_DIR`, default `/opt/docker/restic/restore`). The script
 parses `secrets.env` like systemd does, without a shell, so a password with
 characters such as `$`, `#`, `&` or spaces is taken literally.
-`restic-repo-repair.sh` serves the same purpose for repairs; it adds a banner
-and a log file and is therefore not meant for pipelines.
+
+To repair a damaged repository use `restic-repo-repair.sh`; it adds a banner and
+a log file and is therefore not meant for pipelines.
 
 #### Test a whole job
 
@@ -165,10 +170,11 @@ contains characters that a shell interprets (`$`, `#`, `&`, quotes, spaces),
 the value arrives wrong or empty; use `scripts/restic-run.sh`, which parses
 the file like systemd, instead.
 
-If you do not want the password on disk, omit the `secrets.env` line and type
-the password instead (copy it from the stack environment in Portainer). It is
-read without echo and stays out of the shell history. The systemd timers still
-need the password in `secrets.env`:
+If you do not want the password on disk, leave out the line
+`. /etc/docker-restic-config/secrets.env` in the block above and type the
+password instead (copy it from the stack environment in Portainer). It is read
+without echo and stays out of the shell history. The systemd timers still need
+the password in `secrets.env`:
 
 ```sh
 read -r -s -p 'RESTIC_PASSWORD: ' RESTIC_PASSWORD; echo
