@@ -11,6 +11,7 @@ including its own repository, tag and timer, and is started with
 
 - `docker-compose.yml`: central Restic service
 - `scripts/restic-job.sh`: generic backup, retention and check workflow
+- `scripts/restic-run.sh`: run one restic command against the repository of a job
 - `scripts/restic-repo-repair.sh`: check and repair the repository of one job
 - `jobs/*.env`: per-job repository, source and retention settings
 - `systemd/`: central systemd service and timer template
@@ -76,8 +77,65 @@ with mode 0600):
 sudoedit /etc/docker-restic-config/secrets.env   # line: RESTIC_PASSWORD=...
 ```
 
-Prepare a root shell that loads the host configuration (bash). The file is
-readable by root only, so a normal shell cannot source it:
+#### Restic commands against a job's repository
+
+`scripts/restic-run.sh <job> <restic-command> [arguments]` runs one restic
+command with the repository, password, SSH key and cache of that job. It reads
+`systemd.env`, `secrets.env` and `jobs/<job>.env` itself and uses `sudo` when
+the configuration is not readable for your user, so it works from a normal
+shell:
+
+```sh
+cd /opt/docker/portainer-compose-unpacker/stacks/restic/docker-restic-config
+
+./scripts/restic-run.sh n8n snapshots
+./scripts/restic-run.sh n8n ls --long latest
+./scripts/restic-run.sh n8n check
+./scripts/restic-run.sh n8n stats latest --mode raw-data
+./scripts/restic-run.sh n8n restore latest --target /restore --include /source/1/meta
+```
+
+The script prints nothing but the restic output and passes the exit status on,
+so it works in pipelines. For example, to check that the backed-up dump is
+identical to the file on the host (run no backup in between):
+
+```sh
+sudo sha256sum /srv/backup/zeus/n8n/db/latest.sql
+./scripts/restic-run.sh n8n dump latest /source/1/db/latest.sql | sha256sum
+```
+
+Inside the container the job's sources appear at `/source/1`, `/source/2` and
+`/source/3`, as in the job file, and `/restore` is the restore directory
+(`RESTIC_RESTORE_DIR`, default `/opt/docker/restic/restore`). The script
+parses `secrets.env` like systemd does, without a shell, so a password with
+characters such as `$`, `#`, `&` or spaces is taken literally.
+`restic-repo-repair.sh` serves the same purpose for repairs; it adds a banner
+and a log file and is therefore not meant for pipelines.
+
+#### Test a whole job
+
+To test a job exactly as the timer runs it, including the host-side hooks and
+the notification, start the service:
+
+```sh
+sudo systemctl start restic-backup@paperless.service
+journalctl -u restic-backup@paperless.service -f
+```
+
+The service reads `RESTIC_PASSWORD` from `/etc/docker-restic-config/secrets.env`,
+not from Portainer. If that file does not contain the password, the timers fail
+for the same reason as a manual command without it.
+
+#### Run Compose yourself
+
+The restic part of a backup (backup, retention and check) can be started
+without the hooks. `PRE_BACKUP_COMMAND` (for example database dumps, the
+Portainer API backup or stopping a container) and `POST_BACKUP_COMMAND` (for
+example restarting it) are executed by `scripts/systemd-backup-job.sh`, not by
+the container. Run on its own, the command below backs up whatever dump file is
+already there, which may be old. Prepare a root shell that loads the host
+configuration (bash). The file is readable by root only, so a normal shell
+cannot source it:
 
 ```sh
 sudo -s
@@ -89,68 +147,32 @@ set -a
 : "${RESTIC_CACHE_DIR:=/opt/docker/restic/cache}"
 : "${RESTIC_RESTORE_DIR:=/opt/docker/restic/restore}"
 set +a
-```
 
-`systemd.env` sets `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME` and the output
-directory as for the timers. The two directories are not part of
-`systemd.env`; the defaults are those from `.env.example`, so adjust them if the
-stack environment sets other values. The remaining variables have defaults in
-`docker-compose.yml`. The variables, including the password, exist only in this
-shell; leave it with `exit` when you are done.
-
-If you do not want the password on disk, skip `secrets.env`: omit that line and
-type the password instead (copy it from the stack environment in Portainer).
-It is read without echo and stays out of the shell history:
-
-```sh
-read -r -s -p 'RESTIC_PASSWORD: ' RESTIC_PASSWORD; echo
-export RESTIC_PASSWORD
-```
-
-Note that the systemd timers still need the password in `secrets.env`.
-
-Run only the Restic part of one backup (retention and check included):
-
-```sh
 set -a
 . jobs/paperless.env
 set +a
 docker compose run --rm restic-job /scripts/restic-job.sh paperless
 ```
 
-This does not run the host-side hooks of the job. `PRE_BACKUP_COMMAND` (for
-example database dumps, the Portainer API backup or stopping a container) and
-`POST_BACKUP_COMMAND` (for example restarting it) are executed by
-`scripts/systemd-backup-job.sh`, not by the container. Run on its own, the
-command above backs up whatever dump file is already there, which may be old.
-To test a job exactly as the timer runs it, including the hooks and the
-notification, start the service:
+`systemd.env` sets `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME` and the output
+directory as for the timers. The two directories are not part of
+`systemd.env`; the defaults are those from `.env.example`, so adjust them if the
+stack environment sets other values. The variables, including the password,
+exist only in this shell; leave it with `exit` when you are done.
+
+Sourcing `secrets.env` in a shell treats it as a shell script. If the password
+contains characters that a shell interprets (`$`, `#`, `&`, quotes, spaces),
+the value arrives wrong or empty; use `scripts/restic-run.sh`, which parses
+the file like systemd, instead.
+
+If you do not want the password on disk, omit the `secrets.env` line and type
+the password instead (copy it from the stack environment in Portainer). It is
+read without echo and stays out of the shell history. The systemd timers still
+need the password in `secrets.env`:
 
 ```sh
-sudo systemctl start restic-backup@paperless.service
-journalctl -u restic-backup@paperless.service -f
-```
-
-The service reads `RESTIC_PASSWORD` from `/etc/docker-restic-config/secrets.env`,
-not from Portainer. If that file does not contain the password, the timers fail
-for the same reason as a manual command without it.
-
-List snapshots for a specific repository (shell prepared as above):
-
-```sh
-set -a
-. jobs/paperless.env
-set +a
-docker compose run --rm restic-job -c '. /jobs/paperless.env && export RESTIC_REPOSITORY RESTIC_CACHE_DIR=/cache && restic snapshots'
-```
-
-Restore into the configured restore directory (shell prepared as above):
-
-```sh
-set -a
-. jobs/paperless.env
-set +a
-docker compose run --rm restic-job -c '. /jobs/paperless.env && export RESTIC_REPOSITORY RESTIC_CACHE_DIR=/cache && restic restore latest --target /restore'
+read -r -s -p 'RESTIC_PASSWORD: ' RESTIC_PASSWORD; echo
+export RESTIC_PASSWORD
 ```
 
 ## systemd installation
